@@ -1,5 +1,5 @@
 """
-Thin client for twitterapi.io — wraps the two endpoints this project
+Thin client for X profile and timeline reads — wraps the two endpoints this project
 depends on, handles cursor pagination, and normalizes errors so
 callers never have to deal with raw requests exceptions or partial
 JSON.
@@ -24,26 +24,30 @@ class UserNotFoundError(TwitterClientError):
 
 
 class RateLimitError(TwitterClientError):
-    """twitterapi.io rate limit hit — caller should back off/retry."""
+    """Upstream rate limit hit — caller should back off/retry."""
 
 
 class UpstreamAPIError(TwitterClientError):
     """Any other non-2xx response from twitterapi.io."""
 
 
-def _headers():
-    # CONFIRM against twitterapi.io docs — some APIs use "Authorization: Bearer <key>"
-    # instead of a custom header. Adjust here if your test call needs a different header.
-    return {"x-api-key": settings.TWITTERAPI_IO_KEY}
-
-
 def _get(path, params, timeout=15, max_retries=3):
-    url = f"{settings.TWITTERAPI_IO_BASE_URL}{path}"
+    if settings.TWITTER_PROVIDER == "blipbird":
+        base, key = "https://api.blipbird.com", settings.BLIPBIRD_API_KEY.strip()
+        if not key:
+            raise UpstreamAPIError("BLIPBIRD_API_KEY is required for Blipbird")
+    elif settings.TWITTER_PROVIDER == "twitterapi":
+        base, key = settings.TWITTERAPI_IO_BASE_URL, settings.TWITTERAPI_IO_KEY
+    else:
+        raise UpstreamAPIError("Unknown TWITTER_PROVIDER")
     backoff = 1.0
 
     for attempt in range(max_retries):
         try:
-            resp = requests.get(url, headers=_headers(), params=params, timeout=timeout)
+            resp = requests.get(
+                f"{base}{path}", headers={"x-api-key": key}, params=params,
+                timeout=timeout, allow_redirects=False,
+            )
         except requests.exceptions.RequestException as exc:
             raise UpstreamAPIError(f"Network error calling {path}: {exc}") from exc
 
@@ -57,15 +61,23 @@ def _get(path, params, timeout=15, max_retries=3):
                 time.sleep(backoff)
                 backoff *= 2
                 continue
-            raise RateLimitError("twitterapi.io rate limit hit after retries")
+            raise RateLimitError("Upstream rate limit hit after retries")
 
-        if not resp.ok:
+        if not 200 <= resp.status_code < 300:
             raise UpstreamAPIError(f"{path} returned {resp.status_code}: {resp.text[:300]}")
 
         try:
-            return resp.json()
+            payload = resp.json()
         except ValueError as exc:
             raise UpstreamAPIError(f"Non-JSON response from {path}: {resp.text[:300]}") from exc
+
+        if not isinstance(payload, dict):
+            raise UpstreamAPIError(f"Invalid response for {path}")
+        if payload.get("status") == "error":
+            if (payload.get("message") or payload.get("msg")) == "user not found":
+                raise UserNotFoundError("User not found")
+            raise UpstreamAPIError(f"Lookup failed for {path}")
+        return payload
 
 
 def get_user_info(username: str) -> dict:
@@ -76,11 +88,11 @@ def get_user_info(username: str) -> dict:
     """
     payload = _get("/twitter/user/info", {"userName": username})
 
-    # CONFIRM: some twitterapi.io endpoints nest under "data", others don't.
-    # Adjust this line after your first real test call.
     data = payload.get("data")
     if not data:
         raise UserNotFoundError(f"user/info returned no data for '{username}'")
+    if not isinstance(data, dict) or not data.get("id") or not data.get("createdAt"):
+        raise UpstreamAPIError("Profile lacks an ID or creation date")
     return data
 
 
@@ -93,25 +105,36 @@ def get_tweet_timeline(user_id: str, max_tweets: int = 200, page_size: int = 20)
     tweets: list[dict] = []
     cursor = None
 
+    seen_ids = set()
+    cursors = set()
+    # Both prediction views request 150 tweets. Bound paid lookups even on sparse pages.
     while len(tweets) < max_tweets:
+        if settings.TWITTER_PROVIDER == "blipbird" and len(cursors) >= 8:
+            break
         params = {"userId": user_id}
         if cursor:
             params["cursor"] = cursor
 
         payload = _get("/twitter/user/tweet_timeline", params)
 
-        # CONFIRM shape against a real response — adjust key names if needed.
-        page_tweets = payload.get("data", {}).get("tweets", [])
-        if not page_tweets:
-            break
+        page_tweets = payload.get("tweets")
+        if page_tweets is None and isinstance(payload.get("data"), dict):
+            page_tweets = payload["data"].get("tweets")
+        if not isinstance(page_tweets, list):
+            raise UpstreamAPIError("Invalid timeline page")
+        for tweet in page_tweets:
+            if not isinstance(tweet, dict) or not tweet.get("id"):
+                raise UpstreamAPIError("Invalid timeline item")
+            if tweet["id"] not in seen_ids:
+                tweets.append(tweet)
+                seen_ids.add(tweet["id"])
 
-        tweets.extend(page_tweets)
-
-        if not payload.get("has_next_page"):
+        if not page_tweets or len(tweets) >= max_tweets or not payload.get("has_next_page"):
             break
-        cursor = payload.get("cursor") or payload.get("next_cursor")
-        if not cursor:
+        cursor = payload.get("next_cursor") or payload.get("cursor")
+        if not cursor or cursor in cursors:
             break
+        cursors.add(cursor)
 
         time.sleep(0.2)  # small courtesy delay between paginated calls
 

@@ -80,7 +80,10 @@ REST_FRAMEWORK = {
     "DEFAULT_RENDERER_CLASSES": ["rest_framework.renderers.JSONRenderer"],
 }
 
-# --- twitterapi.io ---
+# --- Profile and timeline lookups ---
+# Opt in with TWITTER_PROVIDER=blipbird and a separate BLIPBIRD_API_KEY.
+TWITTER_PROVIDER = os.environ.get("TWITTER_PROVIDER", "twitterapi")
+BLIPBIRD_API_KEY = os.environ.get("BLIPBIRD_API_KEY", "")
 TWITTERAPI_IO_KEY = os.environ.get("TWITTERAPI_IO_KEY", "")
 TWITTERAPI_IO_BASE_URL = "https://api.twitterapi.io"
 
